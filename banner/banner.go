@@ -177,7 +177,7 @@ func GetTheme(name string) []Color {
 
 // Version represents the current release version of Ganymede CLI.
 // Can be overridden at build time via -ldflags "-X ganymede-cli/banner.Version=x.y.z"
-var Version = "0.1.0"
+var Version = "0.1.1"
 
 // PrintBanner prints the Ganymede CLI header
 func PrintBanner(themeName string, animated bool) {
