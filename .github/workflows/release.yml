@@ -7,9 +7,8 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release tag (e.g. v0.1.0)'
+        description: 'New release tag (e.g. v1.2.3)'
         required: true
-        default: 'v0.1.0'
 
 permissions:
   contents: write
@@ -18,6 +17,8 @@ jobs:
   release:
     name: Build & Publish Release
     runs-on: windows-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -27,67 +28,37 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.23'
-          cache: true
+          go-version-file: go.mod
+          cache: false # no dependencies to cache
 
       - name: Determine Version
         id: version
         shell: pwsh
-        run: |
-          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
-            $rawTag = "${{ github.event.inputs.tag_name }}"
-          } else {
-            $rawTag = "${{ github.ref_name }}"
-          }
-          $cleanVersion = $rawTag.TrimStart('v')
-          Write-Host "Tag: $rawTag"
-          Write-Host "Version: $cleanVersion"
-          echo "tag=$rawTag" >> $env:GITHUB_OUTPUT
-          echo "version=$cleanVersion" >> $env:GITHUB_OUTPUT
-
-      - name: Build Windows AMD64 Executable
-        shell: pwsh
         env:
-          GOOS: windows
-          GOARCH: amd64
+          RAW_TAG: ${{ github.event.inputs.tag_name || github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          New-Item -ItemType Directory -Force -Path "dist/amd64" | Out-Null
-          go build -trimpath -ldflags="-H=windowsgui -s -w -X 'ganymede-cli/banner.Version=${{ steps.version.outputs.tag }}'" -o dist/amd64/ganymede.exe .
-
-      - name: Build Windows ARM64 Executable
-        shell: pwsh
-        env:
-          GOOS: windows
-          GOARCH: arm64
-        run: |
-          New-Item -ItemType Directory -Force -Path "dist/arm64" | Out-Null
-          go build -trimpath -ldflags="-H=windowsgui -s -w -X 'ganymede-cli/banner.Version=${{ steps.version.outputs.tag }}'" -o dist/arm64/ganymede.exe .
-
-      - name: Package Release Archives
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path "artifacts" | Out-Null
-
-          # Package AMD64
-          Copy-Item -Path "dist/amd64/ganymede.exe" -Destination "." -Force
-          Compress-Archive -Path "ganymede.exe", "README.md", "LICENSE" -DestinationPath "artifacts/ganymede-windows-amd64.zip" -Force
-          Remove-Item "ganymede.exe" -Force
-
-          # Package ARM64
-          Copy-Item -Path "dist/arm64/ganymede.exe" -Destination "." -Force
-          Compress-Archive -Path "ganymede.exe", "README.md", "LICENSE" -DestinationPath "artifacts/ganymede-windows-arm64.zip" -Force
-          Remove-Item "ganymede.exe" -Force
-
-      - name: Generate Checksums
-        shell: pwsh
-        run: |
-          Set-Location artifacts
-          $hashes = Get-FileHash -Algorithm SHA256 *.zip | ForEach-Object {
-            "$($_.Hash)  $($_.Path | Split-Path -Leaf)"
+          if ($env:RAW_TAG -notmatch '^v\d+\.\d+\.\d+$') {
+            throw "Release tag must look like v1.2.3, got '$env:RAW_TAG'"
           }
-          $hashes | Out-File -FilePath checksums.txt -Encoding utf8
-          Get-Content checksums.txt
-          Set-Location ..
+          # Published files must never change: WinGet manifests pin their SHA256.
+          $existing = gh api "repos/$env:GITHUB_REPOSITORY/releases" --paginate --jq '.[].tag_name'
+          if ($LASTEXITCODE -ne 0) { throw 'Could not list the existing releases' }
+          if ($existing -contains $env:RAW_TAG) {
+            throw "Release $env:RAW_TAG already exists. Use a new version number."
+          }
+          "tag=$env:RAW_TAG" >> $env:GITHUB_OUTPUT
+
+      - name: Vet & Test
+        shell: pwsh
+        run: |
+          go vet ./...
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          go test ./...
+
+      - name: Build & Package
+        shell: pwsh
+        run: ./scripts/build.ps1 -Version '${{ steps.version.outputs.tag }}' -Package
 
       - name: Create GitHub Release
         id: create_release
@@ -129,4 +100,6 @@ jobs:
         uses: vedantmgoyal9/winget-releaser@v2
         with:
           identifier: ebsglobal.ganymede
+          release-tag: ${{ needs.release.outputs.tag }}
+          installers-regex: 'ganymede-windows-(amd64|arm64)\.zip$' # the default ignores zip files
           token: ${{ secrets.WINGET_TOKEN }}

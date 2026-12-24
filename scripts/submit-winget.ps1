@@ -10,7 +10,7 @@ param (
 
 $ErrorActionPreference = 'Stop'
 
-Write-Host ('✦ Validating WinGet Manifests for ebsglobal.ganymede v' + $Version + '...') -ForegroundColor Cyan
+Write-Host ('Validating WinGet Manifests for ebsglobal.ganymede v' + $Version + '...') -ForegroundColor Cyan
 
 $manifestDir = "manifests/e/ebsglobal/ganymede/$Version"
 if (-not (Test-Path $manifestDir)) {
@@ -22,11 +22,11 @@ winget validate --manifest $manifestDir
 if ($LASTEXITCODE -ne 0) {
     Write-Error 'Manifest validation failed. Please check errors above.'
 }
-Write-Host '✓ Manifest schema validation passed successfully!' -ForegroundColor Green
+Write-Host 'Manifest schema validation passed successfully!' -ForegroundColor Green
 
 # 2. Submission options
 Write-Host ''
-Write-Host '✦ WinGet Submission Instructions:' -ForegroundColor Cyan
+Write-Host 'WinGet Submission Instructions:' -ForegroundColor Cyan
 Write-Host '================================================================================' -ForegroundColor Gray
 Write-Host 'You have 3 easy ways to submit this package to Microsoft:' -ForegroundColor Yellow
 Write-Host ''
@@ -35,7 +35,7 @@ Write-Host '  1. Create a GitHub Personal Access Token [Classic] with public_rep
 Write-Host '     https://github.com/settings/tokens'
 Write-Host '  2. Go to your repository on GitHub: Settings -> Secrets and variables -> Actions'
 Write-Host '  3. Add a New Repository Secret named WINGET_TOKEN with your PAT.'
-Write-Host '  4. Push a git tag: git tag v0.1.0 and git push origin v0.1.0'
+Write-Host '  4. Push a git tag: git tag vX.Y.Z and git push origin vX.Y.Z (always a new version)'
 Write-Host '  5. The release workflow will automatically build, publish, and submit to WinGet!'
 Write-Host ''
 Write-Host 'Option 2 [Using official WingetCreate CLI]:' -ForegroundColor White

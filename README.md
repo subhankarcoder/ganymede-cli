@@ -8,9 +8,9 @@ Ganymede CLI lets designers pick colors from anywhere on their active screen wit
 
 ## ✨ Features
 
-- 🎯 **Figma/Canva-Style Precision Eyedropper**: An authentic design tool experience with a high-DPI angled pipette cursor whose nozzle points directly at `(1, 1)`.
-- 🔍 **Circular Magnifying Loupe**: An authentic Figma/Canva circular lens with an 11×11 zoomed pixel grid, 1px separating grid lines, center pixel reticle, and an outer 7px color swatch ring filled with the live color.
-- ⚡ **Zero-Lag Freeze-Frame Architecture**: Instantaneous 5ms screen snapshot in local RAM. Zero `GetDC(0)` polling during mouse movement, meaning 144Hz+ fluid movement with zero CPU spikes, zero stutter, and zero Windows freezes.
+- 🎯 **Figma/Canva-Style Precision Eyedropper**: An authentic design tool experience with a high-DPI angled pipette cursor whose nozzle points at the sampled pixel.
+- 🔍 **Magnifying Lens**: A round lens zooms into the 11×11 pixels around the cursor and outlines the one you are picking, with a compact label showing its swatch and live color code. It scales with each monitor's DPI.
+- ⚡ **Lightweight**: Only the few pixels around the cursor are sampled as it moves, and the background listener sleeps until your hotkey is pressed.
 - 📋 **One-Click / Spacebar Clipboard Copying**: Left-click or press Spacebar/Enter to sample and copy the color code to your Windows clipboard. Press `Esc` or right-click to cancel.
 - 🚀 **Next.js-Style Setup Wizard**: Interactive CLI prompts with keyboard buffer draining, arrow-key navigation, radio indicators (`❯ ●`), live scanning indicators, and clean inline completion badges.
 - ⚡ **Live Hotkey Conflict Detection**: Scans Windows hotkey registrations in real time to alert you if a shortcut is already locked by another program and guides you to conflict-free options.
@@ -34,21 +34,32 @@ winget install ebsglobal.ganymede
 
 > **Note**: WinGet automatically exposes the `ganymede` command to your system `PATH`. You can run `ganymede` immediately from any terminal!
 
+**Upgrading or uninstalling**: stop the background listener first, because Windows cannot replace a running program:
+
+```powershell
+ganymede stop
+winget upgrade ebsglobal.ganymede
+
+# Before uninstalling, also remove the startup entry
+ganymede config startup disable
+```
+
 ### 2. Manual / Build from Source
 ```powershell
 # Clone the repository
 git clone https://github.com/subhankarcoder/ganymede-cli.git
 cd ganymede-cli
 
-# Build executable (Windows GUI subsystem enables silent background execution)
-go build -trimpath -ldflags "-H=windowsgui -s -w" -o ganymede.exe .
+# Build ganymede.exe (command line) and ganymedew.exe (windowless background listener).
+# Keep both in the same folder.
+.\scripts\build.ps1
 
 # Run the interactive setup wizard
 .\ganymede.exe init
 ```
 
-### 2. Interactive Setup Flow
-During installation, Ganymede walks you through 3 simple questions:
+### 3. Interactive Setup Flow
+`ganymede init` walks you through 3 simple questions:
 
 1. **Preferred Color Mode**:
    - `HEX` (`#6366F1`) - Modern web & UI design (CSS, HTML, Tailwind, Figma)
@@ -62,8 +73,8 @@ During installation, Ganymede walks you through 3 simple questions:
    *(If another application is using a combination, Ganymede flags it in red `[✗ In use]` and guides you).*
 
 3. **Activate on Windows Startup**:
-   - `Yes (Recommended)` - Automatically runs the listener in the background on Windows login.
-   - `No` - Manual start required (`ganymede start`).
+   - `Yes (Recommended)` - Runs the listener in the background now and on every Windows login.
+   - `No` - Manual start required (`ganymede start --background`).
 
 ---
 
@@ -73,13 +84,18 @@ During installation, Ganymede walks you through 3 simple questions:
 | :--- | :--- |
 | `ganymede init` / `setup` | Launch the 3-step interactive setup wizard |
 | `ganymede pick` | Immediately trigger the screen eyedropper from your terminal |
-| `ganymede start` / `listen` | Start the background hotkey listener |
+| `ganymede hex` / `rgb` / `cmyk` | Pick once in that format, whatever your configured mode is |
+| `ganymede start` / `listen` | Listen for the hotkey in the current terminal |
+| `ganymede start --background` | Listen in the background and free the terminal |
+| `ganymede stop` | Stop the background listener |
 | `ganymede status` | Display active color mode, hotkey status, and startup health |
 | `ganymede config` | Open interactive menu to adjust any of your primary inputs |
 | `ganymede config mode <hex\|rgb\|cmyk>` | Switch clipboard format directly |
 | `ganymede config hotkey` | Re-test system shortcuts and select a new hotkey |
+| `ganymede config hotkey <keys>` | Set any free combination, e.g. `ctrl+shift+k` |
 | `ganymede config startup <enable\|disable>` | Toggle automatic launch on Windows startup |
 | `ganymede config theme <name>` | Change palette theme (`ganymede`, `rainbow`, `cyberpunk`, `sunset`, `aurora`) |
+| `ganymede config sound <on\|off>` | Toggle the sound on pick |
 | `ganymede version` / `--version` | Display current release version |
 | `ganymede help` / `--help` | Display comprehensive manual and usage guide |
 
@@ -102,6 +118,8 @@ Example:
 }
 ```
 
+Changes apply to a running listener immediately when made with `ganymede config`. Set `NO_COLOR=1` to turn off terminal styling.
+
 ---
 
 ## 🚀 CI/CD & Automated WinGet Releases
@@ -109,14 +127,15 @@ Example:
 Ganymede CLI uses GitHub Actions for continuous integration, release packaging, and automatic publishing to Microsoft's official Windows Package Manager repository (`microsoft/winget-pkgs`).
 
 ### How It Works:
-1. **Pushing Changes**: Every push to `main` and pull request automatically triggers `.github/workflows/ci.yml` which vets and cross-compiles Windows AMD64 and ARM64 binaries.
+1. **Pushing Changes**: Every push to `main` and pull request automatically triggers `.github/workflows/ci.yml` which vets, tests and cross-compiles Windows AMD64 and ARM64 binaries.
 2. **Releasing New Versions**: Pushing a version tag triggers `.github/workflows/release.yml`:
    ```powershell
-   git tag v0.1.0
-   git push origin v0.1.0
+   git tag vX.Y.Z
+   git push origin vX.Y.Z
    ```
+   Always use a new version number: WinGet manifests pin the checksums of published files, so the workflow refuses to overwrite a release.
 3. **Automated Pipeline**:
-   - Cross-compiles hardened Windows binaries (`amd64` and `arm64`) with `-trimpath` and GUI subsystem flags.
+   - Cross-compiles hardened Windows binaries (`amd64` and `arm64`) with `-trimpath`.
    - Archives binaries with documentation into release zips.
    - Computes SHA256 checksums.
    - Creates a GitHub Release.

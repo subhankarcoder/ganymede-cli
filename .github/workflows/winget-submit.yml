@@ -6,11 +6,6 @@ on:
       version:
         description: 'Package version to submit (e.g. 0.1.0)'
         required: true
-        default: '0.1.0'
-      token:
-        description: 'GitHub Classic PAT (ghp_...) with public_repo (optional if WINGET_TOKEN secret is set)'
-        required: false
-        default: ''
 
 jobs:
   submit:
@@ -29,22 +24,18 @@ jobs:
       - name: Submit to microsoft/winget-pkgs
         shell: pwsh
         env:
-          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+          # Only ever read from a secret: workflow inputs are shown in the run log.
+          WINGET_CREATE_GITHUB_TOKEN: ${{ secrets.WINGET_TOKEN }}
+          PACKAGE_VERSION: ${{ github.event.inputs.version }}
         run: |
-          $inputToken = "${{ github.event.inputs.token }}"
-          $token = if (-not [string]::IsNullOrWhiteSpace($inputToken)) { $inputToken } else { $env:WINGET_TOKEN }
-
-          if ([string]::IsNullOrWhiteSpace($token)) {
-            Write-Error "No GitHub token found! Please either enter your Classic PAT when running the workflow or save WINGET_TOKEN in Repository Settings -> Secrets and variables -> Actions."
+          if ([string]::IsNullOrWhiteSpace($env:WINGET_CREATE_GITHUB_TOKEN)) {
+            throw "WINGET_TOKEN is not set. Save a Classic PAT with 'public_repo' scope in Settings -> Secrets and variables -> Actions."
+          }
+          if ($env:WINGET_CREATE_GITHUB_TOKEN.StartsWith("github_pat_")) {
+            Write-Warning "Fine-grained tokens cannot fork 'microsoft/winget-pkgs'. If this step fails, use a Classic PAT with 'public_repo' scope."
           }
 
-          if ($token.StartsWith("github_pat_")) {
-            Write-Warning "Detected fine-grained token ('github_pat_...'). Note that fine-grained tokens cannot create forks of 'microsoft/winget-pkgs'. If this step fails with an authorization error, use a Classic PAT ('ghp_...') with 'public_repo' scope."
-          }
-
-          $ver = "${{ github.event.inputs.version }}"
-          $manifestPath = "manifests/e/ebsglobal/ganymede/$ver"
+          $manifestPath = "manifests/e/ebsglobal/ganymede/$env:PACKAGE_VERSION"
+          if (-not (Test-Path $manifestPath)) { throw "Manifest directory not found: $manifestPath" }
           Write-Host "Submitting manifests from: $manifestPath"
-
-          $env:WINGET_CREATE_GITHUB_TOKEN = $token
-          .\wingetcreate.exe submit "$manifestPath" --token "$token" --prtitle "New package: ebsglobal.ganymede version $ver"
+          .\wingetcreate.exe submit "$manifestPath" --prtitle "New package: ebsglobal.ganymede version $env:PACKAGE_VERSION"
