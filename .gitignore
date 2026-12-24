@@ -11,6 +11,7 @@
 *.tar.gz
 *.7z
 dist/
+artifacts/
 build/
 bin/
 

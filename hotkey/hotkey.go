@@ -5,16 +5,15 @@ import (
 	"runtime"
 	"strings"
 	"syscall"
-	"time"
 	"unsafe"
 )
 
 // Win32 modifier constants
 const (
-	MOD_ALT     = 0x0001
-	MOD_CONTROL = 0x0002
-	MOD_SHIFT   = 0x0004
-	MOD_WIN     = 0x0008
+	MOD_ALT      = 0x0001
+	MOD_CONTROL  = 0x0002
+	MOD_SHIFT    = 0x0004
+	MOD_WIN      = 0x0008
 	MOD_NOREPEAT = 0x4000
 
 	WM_HOTKEY = 0x0312
@@ -35,12 +34,15 @@ type MSG struct {
 }
 
 var (
-	user32         = syscall.NewLazyDLL("user32.dll")
-	regHotKey      = user32.NewProc("RegisterHotKey")
-	unregHotKey    = user32.NewProc("UnregisterHotKey")
-	peekMessageW   = user32.NewProc("PeekMessageW")
-	getMessageW    = user32.NewProc("GetMessageW")
-	postQuitMessage = user32.NewProc("PostQuitMessage")
+	user32             = syscall.NewLazyDLL("user32.dll")
+	regHotKey          = user32.NewProc("RegisterHotKey")
+	unregHotKey        = user32.NewProc("UnregisterHotKey")
+	peekMessageW       = user32.NewProc("PeekMessageW")
+	getMessageW        = user32.NewProc("GetMessageW")
+	postThreadMessageW = user32.NewProc("PostThreadMessageW")
+
+	kernel32           = syscall.NewLazyDLL("kernel32.dll")
+	getCurrentThreadID = kernel32.NewProc("GetCurrentThreadId")
 )
 
 // HotkeyOption holds information and live availability for a hotkey choice
@@ -82,6 +84,10 @@ func PresetOptions() []HotkeyOption {
 
 // CheckAvailability tests if a hotkey combination can be registered on this system
 func CheckAvailability(modifiers uint32, vk uint32) bool {
+	// Only the registering thread can unregister a hotkey.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
 	testID := 9999
 	// Try registering hotkey without MOD_NOREPEAT for test
 	r, _, _ := regHotKey.Call(0, uintptr(testID), uintptr(modifiers), uintptr(vk))
@@ -128,6 +134,9 @@ func ParseHotkey(keyStr string) (uint32, uint32, string, error) {
 			labelParts = append(labelParts, "Shift")
 		default:
 			// Key code
+			if vk != 0 {
+				return 0, 0, "", fmt.Errorf("more than one main key")
+			}
 			if len(p) == 1 {
 				ch := rune(p[0])
 				if ch >= 'a' && ch <= 'z' {
@@ -149,51 +158,73 @@ func ParseHotkey(keyStr string) (uint32, uint32, string, error) {
 		return 0, 0, "", fmt.Errorf("hotkey string missing primary key letter (e.g. + P)")
 	}
 
+	// A bare letter, or Shift + letter, would be taken away from normal typing.
+	if mods&^MOD_SHIFT == 0 {
+		return 0, 0, "", fmt.Errorf("hotkey needs at least one of Win, Ctrl or Alt")
+	}
+
 	return mods, vk, strings.Join(labelParts, " + "), nil
 }
 
-// Listen registers the global hotkey and enters message loop, calling onTrigger when pressed
-func Listen(hotkeyKey string, onTrigger func(), stopChan <-chan struct{}) error {
+// Label returns the display form of a hotkey, e.g. "Win + Alt + P".
+func Label(key string) string {
+	if _, _, label, err := ParseHotkey(key); err == nil {
+		return label
+	}
+	return key + " (invalid)"
+}
+
+// Listen registers a global hotkey and calls onTrigger for every press until
+// quit is closed. onReady is called once the hotkey is registered.
+func Listen(key string, onReady, onTrigger func(), quit <-chan struct{}) error {
+	mods, vk, label, err := ParseHotkey(key)
+	if err != nil {
+		return fmt.Errorf("invalid hotkey '%s': %w", key, err)
+	}
+
+	// Hotkey messages are delivered to the thread that registered the hotkey.
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
-	mods, vk, label, err := ParseHotkey(hotkeyKey)
-	if err != nil {
-		return fmt.Errorf("invalid hotkey format '%s': %w", hotkeyKey, err)
-	}
-
-	hotkeyID := 1
-	// Register with MOD_NOREPEAT to prevent spamming
-	r, _, _ := regHotKey.Call(0, uintptr(hotkeyID), uintptr(mods|MOD_NOREPEAT), uintptr(vk))
+	const hotkeyID = 1
+	r, _, _ := regHotKey.Call(0, hotkeyID, uintptr(mods|MOD_NOREPEAT), uintptr(vk))
 	if r == 0 {
-		// Fallback without MOD_NOREPEAT
-		r, _, _ = regHotKey.Call(0, uintptr(hotkeyID), uintptr(mods), uintptr(vk))
-		if r == 0 {
-			return fmt.Errorf("hotkey '%s' is already in use by another program or Windows. Run 'ganymede config hotkey' to pick an available one", label)
-		}
+		return fmt.Errorf("hotkey '%s' is already in use by another program or Windows. Run 'ganymede config hotkey' to pick an available one", label)
 	}
-	defer unregHotKey.Call(0, uintptr(hotkeyID))
+	defer unregHotKey.Call(0, hotkeyID)
 
-	const PM_REMOVE = 0x0001
+	// Create this thread's message queue before anything is posted to it.
 	var msg MSG
+	peekMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0, 0)
 
-	for {
+	threadID, _, _ := getCurrentThreadID.Call()
+	done := make(chan struct{})
+	watcher := make(chan struct{})
+	go func() {
+		defer close(watcher)
 		select {
-		case <-stopChan:
+		case <-quit:
+			postThreadMessageW.Call(threadID, WM_QUIT, 0, 0)
+		case <-done:
+		}
+	}()
+	defer func() { close(done); <-watcher }()
+
+	if onReady != nil {
+		onReady()
+	}
+
+	// GetMessage sleeps until something arrives, so an idle listener uses no CPU.
+	for {
+		r, _, _ := getMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0)
+		switch {
+		case int32(r) < 0:
+			return fmt.Errorf("hotkey message loop failed")
+		case r == 0: // WM_QUIT
 			return nil
-		default:
-			// Process all pending messages for this thread
-			for {
-				res, _, _ := peekMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0, PM_REMOVE)
-				if res == 0 {
-					break
-				}
-				if msg.Message == WM_HOTKEY && msg.WParam == uintptr(hotkeyID) {
-					// Hotkey triggered! Run concurrently so hotkey loop is never blocked
-					go onTrigger()
-				}
-			}
-			time.Sleep(20 * time.Millisecond)
+		case msg.Message == WM_HOTKEY && msg.WParam == hotkeyID:
+			// Run concurrently so the message loop is never blocked
+			go onTrigger()
 		}
 	}
 }

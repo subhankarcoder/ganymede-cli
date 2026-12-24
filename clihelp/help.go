@@ -6,6 +6,7 @@ import (
 
 	"ganymede-cli/banner"
 	"ganymede-cli/config"
+	"ganymede-cli/daemon"
 	"ganymede-cli/hotkey"
 	"ganymede-cli/startup"
 )
@@ -36,7 +37,10 @@ func PrintFullHelp(theme string) {
 	fmt.Printf("   %s%sPRIMARY COMMANDS:%s\n", banner.Bold(), cyan, banner.Reset())
 	printCmd("init, setup, install", "Launch the interactive Next.js-style setup wizard (3 steps)")
 	printCmd("pick, eyedropper", "Trigger screen eyedropper immediately from CLI & copy color")
-	printCmd("start, listen", "Start background listener for global hotkey (e.g. Win+Alt+P)")
+	printCmd("hex, rgb, cmyk", "Pick once in that format, whatever your configured mode is")
+	printCmd("start, listen", "Listen for the global hotkey in this terminal")
+	printCmd("start --background", "Listen in the background and free the terminal")
+	printCmd("stop", "Stop the background listener")
 	printCmd("status", "Show active color mode, hotkey status, and startup configuration")
 	printCmd("config [subcommand]", "Interactively modify preferences or pass specific settings")
 	printCmd("help, --help", "Display this comprehensive user guide and command manual")
@@ -49,10 +53,11 @@ func PrintFullHelp(theme string) {
 	printCmd("config", "Open interactive menu to adjust any of your primary settings")
 	printCmd("config mode <hex|rgb|cmyk>", "Switch active clipboard copy format")
 	printCmd("config hotkey", "Interactive hotkey chooser with live system conflict checking")
+	printCmd("config hotkey <keys>", "Set any free combination, e.g. ctrl+shift+k")
 	printCmd("config startup <enable|disable>", "Enable or disable automatic background launch on Windows startup")
 	printCmd("config theme <name>", "Select palette theme (ganymede, rainbow, cyberpunk, sunset, aurora)")
 	printCmd("config sound <on|off>", "Toggle audio chime feedback when sampling colors")
-	printCmd("config show, list", "Print current settings JSON and configuration file path")
+	printCmd("config show, list", "Print current settings and configuration file path")
 	fmt.Println()
 
 	// Section 4: Hotkey Combinations
@@ -74,10 +79,10 @@ func PrintFullHelp(theme string) {
 	// Section 6: Workflow & Tips
 	fmt.Printf("   %s%sWORKFLOW & TIPS FOR DESIGNERS:%s\n", banner.Bold(), cyan, banner.Reset())
 	fmt.Println("     1. While eyedropper is active, a real-time Loupe card follows the cursor.")
-	fmt.Println("     2. The Loupe displays a 40x40 color swatch, live color code, and X/Y pixels.")
-	fmt.Println("     3. Left-Click anywhere across any connected monitor to sample & copy.")
-	fmt.Println("     4. Press ESC or Right-Click anytime to cancel without modifying clipboard.")
-	fmt.Println("     5. Keep Ganymede running in the background for instant hotkey access.")
+	fmt.Println("     2. It magnifies the pixels around the cursor and shows the live color code.")
+	fmt.Println("     3. Left-Click, Space or Enter samples & copies, on any connected monitor.")
+	fmt.Println("     4. Press Esc, Q or Right-Click to cancel without modifying clipboard.")
+	fmt.Println("     5. Before 'winget upgrade' or uninstall, run 'ganymede stop'.")
 	fmt.Println()
 
 	fmt.Println("  " + divider)
@@ -88,7 +93,7 @@ func PrintFullHelp(theme string) {
 }
 
 func printCmd(name, description string) {
-	fmt.Printf("     %s%-32s%s %s\n",
+	fmt.Printf("     %s%-33s%s %s\n",
 		banner.Bold(), name, banner.Reset(),
 		description,
 	)
@@ -118,19 +123,27 @@ func PrintStatus(cfg *config.Config) {
 	mods, vk, label, err := hotkey.ParseHotkey(cfg.Hotkey)
 	hotkeyStatus := ""
 	if err == nil {
-		avail := hotkey.CheckAvailability(mods, vk)
-		if avail {
+		if daemon.IsRunning() {
+			hotkeyStatus = fmt.Sprintf("%s (%s[✓ Active]%s)", label, green, banner.Reset())
+		} else if hotkey.CheckAvailability(mods, vk) {
 			hotkeyStatus = fmt.Sprintf("%s (%s[✓ Available]%s)", label, green, banner.Reset())
 		} else {
 			hotkeyStatus = fmt.Sprintf("%s (%s[✗ In use or registered]%s)", label, red, banner.Reset())
 		}
 	} else {
-		hotkeyStatus = cfg.Hotkey + " (Invalid format)"
+		hotkeyStatus = fmt.Sprintf("%s (invalid: %v)", cfg.Hotkey, err)
 	}
 	fmt.Printf("  • %sEyedropper Hotkey:%s    %s%s%s\n",
 		banner.Bold(), banner.Reset(),
 		gold, hotkeyStatus, banner.Reset(),
 	)
+
+	// Listener
+	if daemon.IsRunning() {
+		fmt.Printf("  • %sListener:%s             %sRunning%s\n", banner.Bold(), banner.Reset(), green, banner.Reset())
+	} else {
+		fmt.Printf("  • %sListener:%s             %sStopped%s (run 'ganymede start --background')\n", banner.Bold(), banner.Reset(), dim, banner.Reset())
+	}
 
 	// Startup
 	startEnabled, startPath, _ := startup.IsEnabled()

@@ -1,59 +1,60 @@
 <#
 .SYNOPSIS
     Builds Ganymede CLI for local testing or release packaging.
+.DESCRIPTION
+    Produces two programs that must stay in the same folder:
+      ganymede.exe   the command line program
+      ganymedew.exe  the same program without a console window, which runs the
+                     background hotkey listener (like python.exe / pythonw.exe)
 .PARAMETER Version
-    The version tag to bake into the binary (default: v0.1.0).
+    The version to bake into the binaries.
+.PARAMETER Arch
+    Target architecture of a local build (default: this machine's).
+.PARAMETER OutDir
+    Output folder of a local build (default: current directory).
 .PARAMETER Package
     Creates release ZIP archives for amd64 and arm64 with checksums.
 #>
 param (
-    [string]$Version = 'v0.1.0',
+    [string]$Version = 'dev',
+    [ValidateSet('', 'amd64', 'arm64')]
+    [string]$Arch = '',
+    [string]$OutDir = '.',
     [switch]$Package
 )
 
 $ErrorActionPreference = 'Stop'
 
-Write-Host ('✦ Building Ganymede CLI ' + $Version + '...') -ForegroundColor Cyan
-
-$ldflags = '-H=windowsgui -s -w -X ganymede-cli/banner.Version=' + $Version
+function Build-Programs([string]$GoArch, [string]$Destination) {
+    New-Item -ItemType Directory -Force -Path $Destination | Out-Null
+    $ldflags = "-s -w -X ganymede-cli/banner.Version=$Version"
+    $previous = $env:GOOS, $env:GOARCH
+    try {
+        $env:GOOS = 'windows'
+        if ($GoArch) { $env:GOARCH = $GoArch }
+        go build -trimpath -ldflags $ldflags -o "$Destination/ganymede.exe" .
+        if ($LASTEXITCODE -ne 0) { throw 'Building ganymede.exe failed' }
+        go build -trimpath -ldflags "$ldflags -H=windowsgui" -o "$Destination/ganymedew.exe" .
+        if ($LASTEXITCODE -ne 0) { throw 'Building ganymedew.exe failed' }
+    } finally {
+        $env:GOOS, $env:GOARCH = $previous
+    }
+}
 
 if (-not $Package) {
-    go build -trimpath -ldflags $ldflags -o ganymede.exe .
-    Write-Host '✓ Successfully built: ganymede.exe' -ForegroundColor Green
-    Write-Host '  Test with: .\ganymede.exe version' -ForegroundColor Yellow
+    Build-Programs $Arch $OutDir
+    Write-Host "Built ganymede.exe and ganymedew.exe ($Version) in $OutDir" -ForegroundColor Green
     exit 0
 }
 
-Write-Host '✦ Packaging release archives...' -ForegroundColor Cyan
-
-New-Item -ItemType Directory -Force -Path 'dist/amd64', 'dist/arm64', 'artifacts' | Out-Null
-
-# 1. Windows AMD64
-Write-Host '  -> Compiling Windows AMD64...' -ForegroundColor Gray
-$env:GOOS = 'windows'
-$env:GOARCH = 'amd64'
-go build -trimpath -ldflags $ldflags -o dist/amd64/ganymede.exe .
-Copy-Item -Path 'dist/amd64/ganymede.exe' -Destination 'ganymede.exe' -Force
-Compress-Archive -Path 'ganymede.exe', 'README.md', 'LICENSE' -DestinationPath 'artifacts/ganymede-windows-amd64.zip' -Force
-Remove-Item 'ganymede.exe' -Force
-
-# 2. Windows ARM64
-Write-Host '  -> Compiling Windows ARM64...' -ForegroundColor Gray
-$env:GOOS = 'windows'
-$env:GOARCH = 'arm64'
-go build -trimpath -ldflags $ldflags -o dist/arm64/ganymede.exe .
-Copy-Item -Path 'dist/arm64/ganymede.exe' -Destination 'ganymede.exe' -Force
-Compress-Archive -Path 'ganymede.exe', 'README.md', 'LICENSE' -DestinationPath 'artifacts/ganymede-windows-arm64.zip' -Force
-Remove-Item 'ganymede.exe' -Force
-
-# 3. Compute Checksums
-Write-Host '✦ Generating SHA256 Checksums...' -ForegroundColor Cyan
-Set-Location artifacts
-$hashes = Get-FileHash -Algorithm SHA256 *.zip | ForEach-Object {
-    $_.Hash + '  ' + ($_.Path | Split-Path -Leaf)
+New-Item -ItemType Directory -Force -Path 'artifacts' | Out-Null
+$checksums = foreach ($target in 'amd64', 'arm64') {
+    Write-Host "Packaging Windows $target..." -ForegroundColor Cyan
+    Build-Programs $target "dist/$target"
+    $zip = "artifacts/ganymede-windows-$target.zip"
+    Compress-Archive -Path "dist/$target/ganymede.exe", "dist/$target/ganymedew.exe", 'README.md', 'LICENSE' -DestinationPath $zip -Force
+    (Get-FileHash -Algorithm SHA256 $zip).Hash + '  ' + (Split-Path -Leaf $zip)
 }
-$hashes | Out-File -FilePath checksums.txt -Encoding utf8
-Get-Content checksums.txt
-Set-Location ..
-
-Write-Host '✓ Release assets ready in ./artifacts/' -ForegroundColor Green
+$checksums | Out-File -FilePath 'artifacts/checksums.txt' -Encoding ascii
+$checksums
+Write-Host 'Release assets ready in ./artifacts/' -ForegroundColor Green

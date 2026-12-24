@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -60,7 +61,8 @@ func Exists() bool {
 	return err == nil && !info.IsDir()
 }
 
-// Load reads and parses config.json, returning DefaultConfig if not found
+// Load reads and parses config.json, returning DefaultConfig if not found.
+// The returned config is always usable, also next to an error
 func Load() (*Config, error) {
 	p, err := GetConfigPath()
 	if err != nil {
@@ -72,12 +74,15 @@ func Load() (*Config, error) {
 		if os.IsNotExist(err) {
 			return DefaultConfig(), nil
 		}
-		return nil, fmt.Errorf("failed to read config: %w", err)
+		return DefaultConfig(), fmt.Errorf("failed to read config: %w", err)
 	}
+
+	// Notepad may save the file with a byte order mark
+	data = bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))
 
 	cfg := DefaultConfig()
 	if err := json.Unmarshal(data, cfg); err != nil {
-		return DefaultConfig(), fmt.Errorf("failed to parse config JSON: %w", err)
+		return DefaultConfig(), fmt.Errorf("failed to parse %s: %w", p, err)
 	}
 
 	// Normalize
@@ -113,7 +118,20 @@ func Save(cfg *Config) error {
 		return fmt.Errorf("failed to serialize config: %w", err)
 	}
 
-	if err := os.WriteFile(p, data, 0644); err != nil {
+	// Replace the file in one step: the listener may read it at any time.
+	tmp, err := os.CreateTemp(dir, "config-*.tmp")
+	if err != nil {
+		return fmt.Errorf("failed to write config file: %w", err)
+	}
+	_, err = tmp.Write(data)
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err == nil {
+		err = os.Rename(tmp.Name(), p)
+	}
+	if err != nil {
+		os.Remove(tmp.Name())
 		return fmt.Errorf("failed to write config file: %w", err)
 	}
 	return nil

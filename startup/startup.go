@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"unsafe"
 )
@@ -39,7 +40,7 @@ func IsEnabled() (bool, string, error) {
 	var valType uint32
 	var bufSize uint32
 	r, _, _ = regQueryValueEx.Call(hKey, uintptr(unsafe.Pointer(valName)), 0, uintptr(unsafe.Pointer(&valType)), 0, uintptr(unsafe.Pointer(&bufSize)))
-	if r != 0 {
+	if r != 0 || bufSize < 2 {
 		return false, "", nil // Not in startup
 	}
 
@@ -52,21 +53,46 @@ func IsEnabled() (bool, string, error) {
 	return true, syscall.UTF16ToString(buf), nil
 }
 
-// Enable registers Ganymede in Windows Startup Run key
-func Enable(customExePath string) error {
-	exePath := customExePath
-	if exePath == "" {
-		curExe, err := os.Executable()
-		if err != nil {
-			return fmt.Errorf("unable to determine executable path: %w", err)
-		}
-		exePath = curExe
-	}
+// windowlessName is the build of Ganymede that never opens a console window.
+const windowlessName = "ganymedew.exe"
 
-	// Ensure absolute path
-	absPath, err := filepath.Abs(exePath)
-	if err == nil {
-		exePath = absPath
+func executable() (string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", fmt.Errorf("unable to determine executable path: %w", err)
+	}
+	// WinGet puts a symlink on PATH; the program folder is behind it.
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = resolved
+	}
+	return exe, nil
+}
+
+// WindowlessSibling returns the path of ganymedew.exe when it is installed
+// next to this program and is not this program itself.
+func WindowlessSibling() (string, bool) {
+	exe, err := executable()
+	if err != nil || strings.EqualFold(filepath.Base(exe), windowlessName) {
+		return "", false
+	}
+	sibling := filepath.Join(filepath.Dir(exe), windowlessName)
+	info, err := os.Stat(sibling)
+	return sibling, err == nil && !info.IsDir()
+}
+
+// ListenerExe returns the program to run as the background listener.
+func ListenerExe() (string, error) {
+	if sibling, ok := WindowlessSibling(); ok {
+		return sibling, nil
+	}
+	return executable()
+}
+
+// Enable registers Ganymede in Windows Startup Run key
+func Enable() error {
+	exePath, err := ListenerExe()
+	if err != nil {
+		return err
 	}
 
 	// Command to run on startup: "path\to\ganymede.exe" start --silent

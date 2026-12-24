@@ -3,11 +3,11 @@ package banner
 import (
 	"fmt"
 	"math"
-	"os"
+	"slices"
 	"strings"
-	"syscall"
 	"time"
-	"unsafe"
+
+	"ganymede-cli/console"
 )
 
 // Color represents an RGB color
@@ -28,15 +28,15 @@ var (
 
 	// Rainbow Spectrum: Vivid continuous spectrum
 	ThemeRainbow = []Color{
-		{R: 255, G: 59, B: 48},   // Red
-		{R: 255, G: 149, B: 0},   // Orange
-		{R: 255, G: 204, B: 0},   // Yellow
-		{R: 52, G: 199, B: 89},   // Green
-		{R: 0, G: 199, B: 190},   // Teal
-		{R: 48, G: 176, B: 254},  // Light Blue
-		{R: 88, G: 86, B: 214},   // Indigo
-		{R: 175, G: 82, B: 222},  // Purple
-		{R: 255, G: 45, B: 85},   // Pink
+		{R: 255, G: 59, B: 48},  // Red
+		{R: 255, G: 149, B: 0},  // Orange
+		{R: 255, G: 204, B: 0},  // Yellow
+		{R: 52, G: 199, B: 89},  // Green
+		{R: 0, G: 199, B: 190},  // Teal
+		{R: 48, G: 176, B: 254}, // Light Blue
+		{R: 88, G: 86, B: 214},  // Indigo
+		{R: 175, G: 82, B: 222}, // Purple
+		{R: 255, G: 45, B: 85},  // Pink
 	}
 
 	// Cyberpunk: Neon Pink -> Royal Purple -> Electric Cyan
@@ -88,29 +88,6 @@ var prismEmblem = []string{
 	`                  ▼`,
 }
 
-func init() {
-	enableWindowsANSI()
-}
-
-// enableWindowsANSI ensures virtual terminal processing is enabled on Windows
-func enableWindowsANSI() {
-	if os.Getenv("TERM") == "dumb" {
-		return
-	}
-	kernel32 := syscall.NewLazyDLL("kernel32.dll")
-	setConsoleMode := kernel32.NewProc("SetConsoleMode")
-	getConsoleMode := kernel32.NewProc("GetConsoleMode")
-	stdout := syscall.Stdout
-
-	var mode uint32
-	r1, _, _ := getConsoleMode.Call(uintptr(stdout), uintptr(unsafe.Pointer(&mode)))
-	if r1 != 0 {
-		// ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
-		const enableVT = 0x0004
-		setConsoleMode.Call(uintptr(stdout), uintptr(mode|enableVT))
-	}
-}
-
 // Interpolate computes an intermediate color along a multi-stop palette for t in [0, 1]
 func Interpolate(palette []Color, t float64) Color {
 	if len(palette) == 0 {
@@ -141,29 +118,45 @@ func Interpolate(palette []Color, t float64) Color {
 	}
 }
 
+// ansi returns an escape sequence, or nothing when styling is off.
+func ansi(seq string) string {
+	if !console.Color {
+		return ""
+	}
+	return seq
+}
+
 // RGB returns the ANSI truecolor escape string for foreground
 func (c Color) RGB() string {
-	return fmt.Sprintf("\x1b[38;2;%d;%d;%dm", c.R, c.G, c.B)
+	return ansi(fmt.Sprintf("\x1b[38;2;%d;%d;%dm", c.R, c.G, c.B))
 }
 
 // BgRGB returns the ANSI truecolor escape string for background
 func (c Color) BgRGB() string {
-	return fmt.Sprintf("\x1b[48;2;%d;%d;%dm", c.R, c.G, c.B)
+	return ansi(fmt.Sprintf("\x1b[48;2;%d;%d;%dm", c.R, c.G, c.B))
 }
 
 // Reset returns the ANSI reset code
 func Reset() string {
-	return "\x1b[0m"
+	return ansi("\x1b[0m")
 }
 
 // Bold returns ANSI bold code
 func Bold() string {
-	return "\x1b[1m"
+	return ansi("\x1b[1m")
 }
 
 // Dim returns ANSI dim code
 func Dim() string {
-	return "\x1b[2m"
+	return ansi("\x1b[2m")
+}
+
+// ThemeNames lists the selectable themes.
+var ThemeNames = []string{"ganymede", "cyberpunk", "rainbow", "sunset", "aurora"}
+
+// IsTheme reports whether name is a selectable theme.
+func IsTheme(name string) bool {
+	return slices.Contains(ThemeNames, name)
 }
 
 // GetTheme returns the palette for a given name
@@ -226,7 +219,7 @@ func PrintBanner(themeName string, animated bool) {
 		sb.WriteString(Reset())
 		fmt.Println(sb.String())
 
-		if animated {
+		if animated && console.Interactive {
 			time.Sleep(20 * time.Millisecond)
 		}
 	}
@@ -264,7 +257,7 @@ func PrintIllustration(themeName string, animated bool) {
 		sb.WriteString(Reset())
 		fmt.Println(sb.String())
 
-		if animated {
+		if animated && console.Interactive {
 			time.Sleep(25 * time.Millisecond)
 		}
 	}

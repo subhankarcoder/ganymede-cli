@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -13,51 +14,22 @@ import (
 	"ganymede-cli/clihelp"
 	"ganymede-cli/colorutil"
 	"ganymede-cli/config"
+	"ganymede-cli/console"
+	"ganymede-cli/daemon"
 	"ganymede-cli/hotkey"
 	"ganymede-cli/picker"
 	"ganymede-cli/prompt"
 	"ganymede-cli/startup"
 )
 
+// CLI palette
 var (
-	kernel32          = syscall.NewLazyDLL("kernel32.dll")
-	user32            = syscall.NewLazyDLL("user32.dll")
-	procAttachConsole = kernel32.NewProc("AttachConsole")
-	procFreeConsole   = kernel32.NewProc("FreeConsole")
-	getConsoleWindow  = kernel32.NewProc("GetConsoleWindow")
-	showWindow        = user32.NewProc("ShowWindow")
+	cyan  = banner.Color{R: 56, G: 189, B: 248}
+	gold  = banner.Color{R: 251, G: 191, B: 36}
+	green = banner.Color{R: 52, G: 199, B: 89}
+	red   = banner.Color{R: 239, G: 68, B: 68}
+	dim   = banner.Color{R: 156, G: 163, B: 175}
 )
-
-const (
-	attachParentProcess = ^uintptr(0) // (DWORD)-1 = 0xFFFFFFFF
-	swHide              = 0
-)
-
-func init() {
-	// Detect if launched in silent background mode (e.g. from Windows Startup)
-	silent := false
-	for _, arg := range os.Args[1:] {
-		if arg == "--silent" || arg == "-silent" || arg == "/silent" {
-			silent = true
-			break
-		}
-	}
-
-	if silent {
-		// If started in silent background mode and a console window was attached/allocated,
-		// hide and detach it immediately.
-		hwnd, _, _ := getConsoleWindow.Call()
-		if hwnd != 0 {
-			showWindow.Call(hwnd, swHide)
-		}
-		procFreeConsole.Call()
-	} else {
-		// When compiled with -ldflags "-H=windowsgui", Windows does not attach a console
-		// by default. Attach to the parent console (cmd / powershell / terminal) so that
-		// CLI commands, menus, and banners render directly into the user's terminal.
-		procAttachConsole.Call(attachParentProcess)
-	}
-}
 
 func main() {
 	themeFlag := flag.String("theme", "", "Color theme (ganymede, rainbow, cyberpunk, sunset, aurora)")
@@ -67,18 +39,19 @@ func main() {
 	versionFlag := flag.Bool("version", false, "Display version information")
 	flag.BoolVar(versionFlag, "v", false, "Display version information (shorthand)")
 	silentFlag := flag.Bool("silent", false, "Silent execution mode for background startup")
+	flag.Usage = func() { fmt.Fprintln(os.Stderr, "Run 'ganymede help' for available commands and options.") }
 
 	flag.Parse()
 	args := flag.Args()
 
 	if *versionFlag {
-		fmt.Printf("Ganymede CLI v%s\n", strings.TrimPrefix(banner.Version, "v"))
+		printVersion()
 		return
 	}
 
 	cfg, err := config.Load()
 	if err != nil {
-		cfg = config.DefaultConfig()
+		fmt.Fprintf(os.Stderr, "Warning: %v. Using default settings.\n", err)
 	}
 
 	activeTheme := cfg.Theme
@@ -105,25 +78,41 @@ func main() {
 	subArgs := args[1:]
 
 	switch cmd {
-	case "version", "-v", "--version":
-		fmt.Printf("Ganymede CLI v%s\n", strings.TrimPrefix(banner.Version, "v"))
-		return
+	case "version":
+		printVersion()
 
 	case "init", "install", "setup":
 		handleInit(cfg)
 
 	case "pick", "capture", "eyedropper":
-		handlePick(cfg)
+		handlePick(cfg.ColorMode, cfg.Sound)
+
+	case "hex", "rgb", "cmyk":
+		handlePick(cmd, cfg.Sound)
 
 	case "start", "listen", "daemon":
-		silent := *silentFlag
+		silent, background := *silentFlag, false
 		for _, a := range subArgs {
-			if a == "--silent" || a == "-silent" || a == "/silent" {
+			switch strings.ToLower(a) {
+			case "--silent", "-silent", "/silent":
 				silent = true
-				break
+			case "--background", "-b":
+				background = true
+			default:
+				fail("Unknown option '%s'. Usage: ganymede start [--background]", a)
 			}
 		}
-		handleStart(cfg, silent)
+		switch {
+		case silent:
+			handleSilentStart(cfg)
+		case background:
+			handleBackgroundStart(cfg)
+		default:
+			runListener(cfg, false)
+		}
+
+	case "stop":
+		handleStop()
 
 	case "config":
 		handleConfig(subArgs, cfg)
@@ -143,300 +132,476 @@ func main() {
 		banner.PrintBanner(activeTheme, false)
 
 	case "demo":
-		themes := []string{"ganymede", "cyberpunk", "rainbow", "sunset", "aurora"}
-		for _, th := range themes {
+		for _, th := range banner.ThemeNames {
 			fmt.Printf("\n--- Theme: %s ---\n", strings.ToUpper(th))
 			banner.PrintBanner(th, false)
 		}
 
-	case "hex":
-		c := colorutil.RGB{R: 255, G: 87, B: 51}
-		val := c.Hex()
-		_ = picker.SetClipboard(val)
-		banner.PrintCompact()
-		fmt.Printf("Copied %s%s%s to clipboard! %s\n", banner.Bold(), val, banner.Reset(), c.ANSIColorBlock())
-
-	case "rgb":
-		c := colorutil.RGB{R: 99, G: 102, B: 241}
-		val := c.RGBString()
-		_ = picker.SetClipboard(val)
-		banner.PrintCompact()
-		fmt.Printf("Copied %s%s%s to clipboard! %s\n", banner.Bold(), val, banner.Reset(), c.ANSIColorBlock())
-
-	case "cmyk":
-		c := colorutil.RGB{R: 99, G: 102, B: 241}
-		val := c.CMYKString()
-		_ = picker.SetClipboard(val)
-		banner.PrintCompact()
-		fmt.Printf("Copied %s%s%s to clipboard! %s\n", banner.Bold(), val, banner.Reset(), c.ANSIColorBlock())
-
 	default:
-		banner.PrintCompact()
-		fmt.Printf("Unknown command '%s'. Run 'ganymede help' for available commands.\n", cmd)
+		fail("Unknown command '%s'. Run 'ganymede help' for available commands.", cmd)
+	}
+}
+
+func printVersion() {
+	fmt.Printf("Ganymede CLI v%s\n", strings.TrimPrefix(banner.Version, "v"))
+}
+
+// fail prints an error and exits with status 1.
+func fail(format string, args ...any) {
+	fmt.Fprintf(os.Stderr, "Error: "+format+"\n", args...)
+	os.Exit(1)
+}
+
+// exitOnPromptError ends the command when a prompt gave no answer.
+func exitOnPromptError(err error) {
+	if errors.Is(err, prompt.ErrCancelled) {
+		fmt.Println("No changes made.")
+		os.Exit(0)
+	}
+	if err != nil {
+		fail("%v", err)
+	}
+}
+
+func success(format string, args ...any) {
+	fmt.Printf("%s%s✔%s %s\n", banner.Bold(), green.RGB(), banner.Reset(), fmt.Sprintf(format, args...))
+}
+
+func warn(format string, args ...any) {
+	fmt.Printf("%s⚠ %s%s\n", gold.RGB(), fmt.Sprintf(format, args...), banner.Reset())
+}
+
+func rule(width int) {
+	fmt.Println("  " + dim.RGB() + strings.Repeat("─", width) + banner.Reset())
+}
+
+func save(cfg *config.Config) {
+	if err := config.Save(cfg); err != nil {
+		fail("%v", err)
+	}
+}
+
+// activeHotkey returns the hotkey held by our own listener, if one is running.
+func activeHotkey(cfg *config.Config) string {
+	if daemon.IsRunning() {
+		return cfg.Hotkey
+	}
+	return ""
+}
+
+func handleInit(cfg *config.Config) {
+	next, err := prompt.RunSetupWizard(*cfg, activeHotkey(cfg))
+	exitOnPromptError(err)
+	save(next)
+
+	startupErr := setStartup(next.Startup)
+
+	// Start listening now rather than at the next login.
+	var listenErr error
+	if daemon.IsRunning() {
+		daemon.NotifyReload()
+	} else if next.Startup {
+		listenErr = daemon.StartBackground()
+	}
+
+	banner.PrintWelcomeBanner(next.Theme)
+	printSetupSummary(next)
+	if startupErr != nil {
+		warn("Could not update Windows startup: %v", startupErr)
+	}
+	if listenErr != nil {
+		warn("%v", listenErr)
+	}
+}
+
+func setStartup(enable bool) error {
+	if enable {
+		return startup.Enable()
+	}
+	return startup.Disable()
+}
+
+func printSetupSummary(cfg *config.Config) {
+	cfgPath, _ := config.GetConfigPath()
+	bold, reset := banner.Bold(), banner.Reset()
+
+	rule(68)
+	fmt.Printf("  %s%s✨ Ganymede Setup Complete!%s\n", bold, green.RGB(), reset)
+	rule(68)
+	fmt.Printf("  • %sColor Mode:%s        %s%s%s\n", bold, reset, cyan.RGB(), strings.ToUpper(cfg.ColorMode), reset)
+	fmt.Printf("  • %sEyedropper Hotkey:%s %s%s%s\n", bold, reset, gold.RGB(), hotkey.Label(cfg.Hotkey), reset)
+	if cfg.Startup {
+		fmt.Printf("  • %sWindows Startup:%s   %sEnabled%s\n", bold, reset, green.RGB(), reset)
+	} else {
+		fmt.Printf("  • %sWindows Startup:%s   %sDisabled%s\n", bold, reset, dim.RGB(), reset)
+	}
+	fmt.Printf("  • %sConfig File:%s       %s%s%s\n", bold, reset, dim.RGB(), cfgPath, reset)
+	rule(68)
+
+	fmt.Println()
+	if daemon.IsRunning() {
+		fmt.Printf("  %sReady! Press %s anywhere to pick a color.%s\n\n", bold, hotkey.Label(cfg.Hotkey), reset)
+	} else {
+		fmt.Printf("  Run %sganymede start --background%s to activate your hotkey.\n\n", bold, reset)
+	}
+	fmt.Printf("  • %sganymede pick%s     - Pick a color right now\n", bold, reset)
+	fmt.Printf("  • %sganymede config%s   - Change your preferences anytime\n", bold, reset)
+	fmt.Printf("  • %sganymede stop%s     - Stop the background listener\n", bold, reset)
+	fmt.Printf("  • %sganymede help%s     - All commands & options\n\n", bold, reset)
+}
+
+func handlePick(mode string, sound bool) {
+	banner.PrintCompact()
+	fmt.Printf("%sScreen eyedropper activated!%s %sClick anywhere to pick color (Esc to cancel)...%s\n",
+		banner.Bold(), banner.Reset(), dim.RGB(), banner.Reset())
+
+	// End the session cleanly on Ctrl+C or when the terminal is closed, or the
+	// eyedropper would stay behind as the system cursor.
+	interrupted := make(chan os.Signal, 1)
+	signal.Notify(interrupted, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-interrupted
+		picker.CancelAndWait(2 * time.Second)
+	}()
+
+	picked, formatted, err := picker.Pick(mode, sound)
+	if errors.Is(err, picker.ErrCancelled) {
+		fmt.Printf("  %sEyedropper cancelled. No color copied.%s\n", dim.RGB(), banner.Reset())
+		return
+	}
+	if picked == nil {
+		fail("could not pick a color: %v", err)
+	}
+
+	bold, reset := banner.Bold(), banner.Reset()
+	fmt.Println()
+	if err != nil {
+		fmt.Printf("  %s%s✖ Picked %s, but it was not copied: %v%s\n", bold, red.RGB(), formatted, err, reset)
+	} else {
+		fmt.Printf("  %s%s✔ Copied %s to clipboard!%s\n", bold, green.RGB(), formatted, reset)
+	}
+	rule(50)
+	if console.Color {
+		fmt.Printf("  • Swatch:    %s\n", picked.ANSIColorBlock())
+	}
+	fmt.Printf("  • HEX:       %s%s%s\n", bold, picked.Hex(), reset)
+	fmt.Printf("  • RGB:       %s\n", picked.RGBString())
+	fmt.Printf("  • CMYK:      %s\n", picked.CMYKString())
+	rule(50)
+	fmt.Println()
+	if err != nil {
 		os.Exit(1)
 	}
 }
 
-func handleInit(cfg *config.Config) {
-	_, err := prompt.RunSetupWizard(cfg)
-	if err != nil {
-		fmt.Printf("Setup encountered an error: %v\n", err)
-	}
-}
-
-func handlePick(cfg *config.Config) {
-	banner.PrintCompact()
-	fmt.Printf("%sScreen eyedropper activated!%s %sClick anywhere to pick color (Esc to cancel)...%s\n",
-		banner.Bold(), banner.Reset(),
-		banner.Color{R: 156, G: 163, B: 175}.RGB(), banner.Reset(),
-	)
-	time.Sleep(80 * time.Millisecond)
-
-	picked, formatted, err := picker.Pick(cfg.ColorMode)
-	if err != nil {
-		if err == picker.ErrCancelled {
-			fmt.Printf("  %sEyedropper cancelled. No color copied.%s\n",
-				banner.Color{R: 156, G: 163, B: 175}.RGB(), banner.Reset())
-			return
+// handleSilentStart runs the listener for Windows startup.
+func handleSilentStart(cfg *config.Config) {
+	// Startup entries written by v0.1.0 launch the console program. Hand over
+	// to the windowless one and update the entry.
+	if exe, windowless := startup.WindowlessSibling(); windowless {
+		if enabled, _, _ := startup.IsEnabled(); enabled {
+			_ = startup.Enable()
 		}
-		fmt.Printf("  %sError picking color: %v%s\n",
-			banner.Color{R: 239, G: 68, B: 68}.RGB(), err, banner.Reset())
+		if err := daemon.StartBackground(); err != nil {
+			fail("could not start %s: %v", exe, err)
+		}
 		return
 	}
-
-	green := banner.Color{R: 52, G: 199, B: 89}.RGB()
-	gold := banner.Color{R: 251, G: 191, B: 36}.RGB()
-	dim := banner.Color{R: 156, G: 163, B: 175}.RGB()
-
-	fmt.Println()
-	fmt.Printf("  %s%s✔ Copied %s to clipboard!%s\n", banner.Bold(), green, formatted, banner.Reset())
-	fmt.Println("  " + dim + strings.Repeat("─", 50) + banner.Reset())
-	fmt.Printf("  • Swatch:    %s\n", picked.ANSIColorBlock())
-	fmt.Printf("  • HEX:       %s%s%s\n", banner.Bold(), picked.Hex(), banner.Reset())
-	fmt.Printf("  • RGB:       %s\n", picked.RGBString())
-	fmt.Printf("  • CMYK:      %s\n", picked.CMYKString())
-	fmt.Printf("  • Active:    %s%s mode%s\n", gold, strings.ToUpper(cfg.ColorMode), banner.Reset())
-	fmt.Println("  " + dim + strings.Repeat("─", 50) + banner.Reset())
-	fmt.Println()
+	runListener(cfg, true)
 }
 
-func handleStart(cfg *config.Config, silent bool) {
-	if !silent {
-		banner.PrintCompact()
-		fmt.Printf("%sStarting background hotkey listener...%s\n", banner.Bold(), banner.Reset())
-
-		mods, vk, label, err := hotkey.ParseHotkey(cfg.Hotkey)
-		if err != nil {
-			fmt.Printf("  %sError parsing hotkey '%s': %v%s\n",
-				banner.Color{R: 239, G: 68, B: 68}.RGB(), cfg.Hotkey, err, banner.Reset())
-			return
-		}
-
-		avail := hotkey.CheckAvailability(mods, vk)
-		if !avail {
-			fmt.Printf("  %s⚠️  Warning: Hotkey '%s' might be reserved or in conflict with another application.%s\n",
-				banner.Color{R: 251, G: 191, B: 36}.RGB(), label, banner.Reset())
-			fmt.Printf("     Run 'ganymede config hotkey' to pick an available alternative.\n\n")
-		}
-
-		green := banner.Color{R: 52, G: 199, B: 89}.RGB()
-		cyan := banner.Color{R: 56, G: 189, B: 248}.RGB()
-		gold := banner.Color{R: 251, G: 191, B: 36}.RGB()
-		dim := banner.Color{R: 156, G: 163, B: 175}.RGB()
-
-		fmt.Println("  " + dim + strings.Repeat("─", 64) + banner.Reset())
-		fmt.Printf("  %s%s✦ Ganymede Color Picker is Active in Background%s\n", banner.Bold(), green, banner.Reset())
-		fmt.Println("  " + dim + strings.Repeat("─", 64) + banner.Reset())
-		fmt.Printf("  • %sGlobal Shortcut:%s  %s%s%s\n", banner.Bold(), banner.Reset(), gold, label, banner.Reset())
-		fmt.Printf("  • %sClipboard Mode:%s   %s%s%s\n", banner.Bold(), banner.Reset(), cyan, strings.ToUpper(cfg.ColorMode), banner.Reset())
-		fmt.Printf("  • %sAction:%s           Press %s anywhere on screen to pick color\n", banner.Bold(), banner.Reset(), label)
-		fmt.Printf("  • %sTo Exit:%s          Press %sCtrl + C%s in this window\n", banner.Bold(), banner.Reset(), banner.Bold(), banner.Reset())
-		fmt.Println("  " + dim + strings.Repeat("─", 64) + banner.Reset())
-		fmt.Println()
+func handleBackgroundStart(cfg *config.Config) {
+	if daemon.IsRunning() {
+		fmt.Printf("Ganymede is already running. Press %s to pick a color.\n", hotkey.Label(cfg.Hotkey))
+		return
 	}
+	if err := daemon.StartBackground(); err != nil {
+		fail("%v", err)
+	}
+	success("Ganymede is running in the background. Press %s to pick a color.", hotkey.Label(cfg.Hotkey))
+}
 
-	stopChan := make(chan struct{})
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
+func handleStop() {
+	wasRunning, err := daemon.StopRunning()
+	if err != nil {
+		fail("%v", err)
+	}
+	if !wasRunning {
+		fmt.Println("Ganymede is not running in the background.")
+		return
+	}
+	success("Ganymede stopped.")
+}
 
-	go func() {
-		<-sigChan
+// runListener listens for the hotkey until it is told to stop.
+func runListener(cfg *config.Config, silent bool) {
+	ctl, err := daemon.Acquire()
+	if errors.Is(err, daemon.ErrRunning) {
 		if !silent {
-			fmt.Println("\nStopping Ganymede listener...")
+			fmt.Printf("Ganymede is already running. Press %s to pick a color, or run 'ganymede stop' first.\n", hotkey.Label(cfg.Hotkey))
 		}
-		close(stopChan)
+		return
+	}
+	if err != nil {
+		fail("%v", err)
+	}
+	defer ctl.Close()
+
+	// A listener that was killed during a pick leaves its cursor behind.
+	picker.RestoreCursors()
+
+	interrupted := make(chan os.Signal, 1)
+	signal.Notify(interrupted, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-interrupted
+		ctl.RequestStop()
 	}()
 
-	err := hotkey.Listen(cfg.Hotkey, func() {
-		// Hotkey pressed!
-		picked, formatted, err := picker.Pick(cfg.ColorMode)
-		if err == nil && picked != nil {
-			if !silent {
-				now := time.Now().Format("15:04:05")
-				green := banner.Color{R: 52, G: 199, B: 89}.RGB()
-				dim := banner.Color{R: 156, G: 163, B: 175}.RGB()
-				fmt.Printf("  [%s%s%s] %s%s✔ Copied %s to clipboard%s %s (%s | %s)\n",
-					dim, now, banner.Reset(),
-					banner.Bold(), green, formatted, banner.Reset(),
-					picked.ANSIColorBlock(),
-					picked.RGBString(),
-					picked.CMYKString(),
-				)
+	commands := make(chan daemon.Command)
+	go func() {
+		for {
+			c := ctl.Wait()
+			commands <- c
+			if c == daemon.Stop {
+				return
 			}
 		}
-	}, stopChan)
+	}()
 
-	if err != nil {
-		fmt.Printf("Listener error: %v\n", err)
+	key, fallback := cfg.Hotkey, ""
+	for {
+		quit := make(chan struct{})
+		ended := make(chan error, 1)
+		go func(key string) {
+			ended <- hotkey.Listen(key, func() {
+				if !silent {
+					printListening(key)
+				}
+			}, func() { onHotkey(silent) }, quit)
+		}(key)
+
+		select {
+		case err := <-ended:
+			// A hotkey set while running may be taken: keep the previous one.
+			if fallback != "" && fallback != key {
+				if !silent {
+					warn("%v", err)
+				}
+				key, fallback = fallback, ""
+				continue
+			}
+			fail("%v", err)
+
+		case c := <-commands:
+			close(quit)
+			<-ended
+			if c == daemon.Stop {
+				picker.CancelAndWait(2 * time.Second)
+				if !silent {
+					fmt.Println("Ganymede listener stopped.")
+				}
+				return
+			}
+			if next, err := config.Load(); err == nil {
+				key, fallback = next.Hotkey, key
+			}
+		}
 	}
+}
+
+// onHotkey picks a color. Settings are read on every press, so changes made
+// with 'ganymede config' apply to a listener that is already running.
+func onHotkey(silent bool) {
+	cfg, _ := config.Load()
+	picked, formatted, err := picker.Pick(cfg.ColorMode, cfg.Sound)
+	if silent || errors.Is(err, picker.ErrCancelled) || errors.Is(err, picker.ErrBusy) {
+		return
+	}
+	if err != nil {
+		warn("Could not copy a color: %v", err)
+		return
+	}
+	fmt.Printf("  [%s%s%s] %s%s✔ Copied %s to clipboard%s %s (%s)\n",
+		dim.RGB(), time.Now().Format("15:04:05"), banner.Reset(),
+		banner.Bold(), green.RGB(), formatted, banner.Reset(),
+		picked.ANSIColorBlock(), otherFormats(*picked, cfg.ColorMode))
+}
+
+// otherFormats returns the color in the two formats that were not copied.
+func otherFormats(c colorutil.RGB, copied string) string {
+	var out []string
+	for _, mode := range []string{"hex", "rgb", "cmyk"} {
+		if mode != copied {
+			out = append(out, c.Format(mode))
+		}
+	}
+	return strings.Join(out, " | ")
+}
+
+func printListening(key string) {
+	bold, reset := banner.Bold(), banner.Reset()
+	fmt.Println()
+	rule(64)
+	fmt.Printf("  %s%s✦ Ganymede is listening%s\n", bold, green.RGB(), reset)
+	rule(64)
+	fmt.Printf("  • %sPick a color:%s  Press %s%s%s anywhere on screen\n", bold, reset, gold.RGB(), hotkey.Label(key), reset)
+	fmt.Printf("  • %sExit:%s          Press Ctrl + C or close this window\n", bold, reset)
+	fmt.Printf("  • %sTip:%s           'ganymede start --background' frees this terminal\n", bold, reset)
+	rule(64)
+	fmt.Println()
 }
 
 func handleConfig(args []string, cfg *config.Config) {
 	if len(args) == 0 {
-		_, err := prompt.RunConfigMenu(cfg)
-		if err != nil {
-			fmt.Printf("Configuration cancelled or error: %v\n", err)
+		startupEnabled, _, _ := startup.IsEnabled()
+		choice, err := prompt.RunConfigMenu(cfg, startupEnabled)
+		exitOnPromptError(err)
+		if choice == "wizard" {
+			handleInit(cfg)
+			return
 		}
-		return
+		args = []string{choice}
 	}
 
 	sub := strings.ToLower(args[0])
+	value := ""
+	if len(args) > 1 {
+		// Joined, so that an unquoted "win + alt + p" works too.
+		value = strings.ToLower(strings.Join(args[1:], ""))
+	}
+
 	switch sub {
 	case "mode", "format":
-		if len(args) < 2 {
-			newMode, err := prompt.PromptColorMode(cfg.ColorMode)
-			if err == nil {
-				cfg.ColorMode = newMode
-				_ = config.Save(cfg)
-				fmt.Printf("Color mode updated to %s\n", strings.ToUpper(newMode))
-			}
-			return
+		if value == "" {
+			mode, err := prompt.PromptColorMode(cfg.ColorMode)
+			exitOnPromptError(err)
+			value = mode
 		}
-		mode := strings.ToLower(args[1])
-		if mode != "hex" && mode != "rgb" && mode != "cmyk" {
-			fmt.Println("Invalid mode. Supported modes: hex, rgb, cmyk")
-			return
+		if value != "hex" && value != "rgb" && value != "cmyk" {
+			fail("Invalid mode '%s'. Supported modes: hex, rgb, cmyk", value)
 		}
-		cfg.ColorMode = mode
-		if err := config.Save(cfg); err != nil {
-			fmt.Printf("Error saving config: %v\n", err)
-			return
-		}
-		banner.PrintCompact()
-		fmt.Printf("Color copy mode updated to %s%s%s\n", banner.Bold(), strings.ToUpper(mode), banner.Reset())
+		cfg.ColorMode = value
+		save(cfg)
+		success("Color copy mode set to %s", strings.ToUpper(value))
 
 	case "hotkey", "shortcut", "key":
-		newKey, err := prompt.PromptHotkey(cfg.Hotkey)
-		if err == nil {
-			cfg.Hotkey = newKey
-			_ = config.Save(cfg)
-			banner.PrintCompact()
-			fmt.Printf("Global hotkey updated to %s%s%s\n", banner.Bold(), strings.ToUpper(newKey), banner.Reset())
+		active := activeHotkey(cfg)
+		if value == "" {
+			key, err := prompt.PromptHotkey(cfg.Hotkey, active)
+			exitOnPromptError(err)
+			value = key
 		}
+		mods, vk, label, err := hotkey.ParseHotkey(value)
+		if err != nil {
+			fail("Invalid hotkey '%s': %v", value, err)
+		}
+		if value != active && !hotkey.CheckAvailability(mods, vk) {
+			fail("%s is already in use by another program or Windows", label)
+		}
+		cfg.Hotkey = value
+		save(cfg)
+		daemon.NotifyReload()
+		success("Global hotkey set to %s", label)
 
 	case "startup", "autostart":
-		if len(args) < 2 {
-			newStart, err := prompt.PromptStartup(cfg.Startup)
-			if err == nil {
-				cfg.Startup = newStart
-				applyStartup(newStart, cfg)
+		var enable bool
+		if value == "" {
+			var err error
+			current, _, _ := startup.IsEnabled()
+			enable, err = prompt.PromptStartup(current)
+			exitOnPromptError(err)
+		} else {
+			enable = parseSwitch(value, "startup <enable|disable>")
+		}
+		if err := setStartup(enable); err != nil {
+			fail("could not update Windows startup: %v", err)
+		}
+		cfg.Startup = enable
+		save(cfg)
+		if !enable {
+			success("Windows startup disabled.")
+			if daemon.IsRunning() {
+				fmt.Println("  The listener keeps running for now. Run 'ganymede stop' to stop it.")
 			}
 			return
 		}
-		val := strings.ToLower(args[1])
-		if val == "enable" || val == "on" || val == "true" || val == "yes" {
-			cfg.Startup = true
-			applyStartup(true, cfg)
-		} else if val == "disable" || val == "off" || val == "false" || val == "no" {
-			cfg.Startup = false
-			applyStartup(false, cfg)
-		} else {
-			fmt.Println("Usage: ganymede config startup <enable|disable>")
+		success("Windows startup enabled. Ganymede will run in the background on login.")
+		if err := daemon.StartBackground(); err != nil {
+			warn("%v", err)
 		}
 
 	case "theme":
-		if len(args) < 2 {
-			newTheme, err := prompt.PromptTheme(cfg.Theme)
-			if err == nil {
-				cfg.Theme = newTheme
-				_ = config.Save(cfg)
-				banner.PrintBanner(newTheme, false)
-				fmt.Printf("Theme updated to '%s'\n", newTheme)
-			}
-			return
+		if value == "" {
+			theme, err := prompt.PromptTheme(cfg.Theme)
+			exitOnPromptError(err)
+			value = theme
 		}
-		themeName := strings.ToLower(args[1])
-		cfg.Theme = themeName
-		_ = config.Save(cfg)
-		banner.PrintBanner(themeName, false)
-		fmt.Printf("Theme set to '%s'\n", themeName)
+		if !banner.IsTheme(value) {
+			fail("Unknown theme '%s'. Supported themes: %s", value, strings.Join(banner.ThemeNames, ", "))
+		}
+		cfg.Theme = value
+		save(cfg)
+		banner.PrintBanner(value, false)
+		success("Theme set to '%s'", value)
 
 	case "sound":
-		if len(args) < 2 {
+		if value == "" {
 			cfg.Sound = !cfg.Sound
 		} else {
-			val := strings.ToLower(args[1])
-			cfg.Sound = (val == "on" || val == "true" || val == "enable")
+			cfg.Sound = parseSwitch(value, "sound <on|off>")
 		}
-		_ = config.Save(cfg)
-		stateStr := "enabled"
-		if !cfg.Sound {
-			stateStr = "disabled"
-		}
-		banner.PrintCompact()
-		fmt.Printf("Audio chime %s\n", stateStr)
+		save(cfg)
+		success("Sound %s", map[bool]string{true: "enabled", false: "disabled"}[cfg.Sound])
 
 	case "show", "list":
 		clihelp.PrintStatus(cfg)
 
 	default:
-		fmt.Printf("Unknown config option '%s'. Supported: mode, hotkey, startup, theme, sound, show\n", sub)
+		fail("Unknown config option '%s'. Supported: mode, hotkey, startup, theme, sound, show", sub)
 	}
 }
 
-func applyStartup(enable bool, cfg *config.Config) {
-	if enable {
-		curExe, _ := os.Executable()
-		if err := startup.Enable(curExe); err != nil {
-			fmt.Printf("Error enabling startup registry: %v\n", err)
-			return
-		}
-		_ = config.Save(cfg)
-		banner.PrintCompact()
-		fmt.Println("Windows startup enabled! Ganymede will run in background on login.")
-	} else {
-		if err := startup.Disable(); err != nil {
-			fmt.Printf("Error disabling startup registry: %v\n", err)
-			return
-		}
-		_ = config.Save(cfg)
-		banner.PrintCompact()
-		fmt.Println("Windows startup disabled.")
+func parseSwitch(value, usage string) bool {
+	switch value {
+	case "enable", "on", "true", "yes":
+		return true
+	case "disable", "off", "false", "no":
+		return false
 	}
+	fail("Invalid value '%s'. Usage: ganymede config %s", value, usage)
+	return false
 }
 
 func printInteractiveWelcome(cfg *config.Config) {
-	cyan := banner.Color{R: 56, G: 189, B: 248}.RGB()
-	gold := banner.Color{R: 251, G: 191, B: 36}.RGB()
-	green := banner.Color{R: 52, G: 199, B: 89}.RGB()
-	dim := banner.Color{R: 156, G: 163, B: 175}.RGB()
+	bold, reset := banner.Bold(), banner.Reset()
 
-	_, _, label, _ := hotkey.ParseHotkey(cfg.Hotkey)
+	if !config.Exists() {
+		fmt.Printf("   %s%sFirst time here?%s Run %sganymede init%s to set up your hotkey in under a minute.\n\n",
+			bold, gold.RGB(), reset, bold, reset)
+	}
 
-	fmt.Printf("   %sCurrent Configuration:%s\n", banner.Bold(), banner.Reset())
-	fmt.Printf("   • Format: %s%s%s  • Hotkey: %s%s%s  • Startup: %s%s%s\n\n",
-		cyan, strings.ToUpper(cfg.ColorMode), banner.Reset(),
-		gold, label, banner.Reset(),
-		green, map[bool]string{true: "Enabled", false: "Disabled"}[cfg.Startup], banner.Reset(),
+	listener := dim.RGB() + "Stopped" + reset
+	if daemon.IsRunning() {
+		listener = green.RGB() + "Running" + reset
+	}
+	fmt.Printf("   %sCurrent Configuration:%s\n", bold, reset)
+	fmt.Printf("   • Format: %s%s%s  • Hotkey: %s%s%s  • Listener: %s\n\n",
+		cyan.RGB(), strings.ToUpper(cfg.ColorMode), reset,
+		gold.RGB(), hotkey.Label(cfg.Hotkey), reset,
+		listener,
 	)
 
-	fmt.Printf("   %sHandy Commands:%s\n", banner.Bold(), banner.Reset())
-	fmt.Printf("   • %sganymede init%s       - Run interactive 3-step setup wizard\n", banner.Bold(), banner.Reset())
-	fmt.Printf("   • %sganymede pick%s       - Immediately sample color anywhere on screen\n", banner.Bold(), banner.Reset())
-	fmt.Printf("   • %sganymede start%s      - Start hotkey listener (%s)\n", banner.Bold(), banner.Reset(), label)
-	fmt.Printf("   • %sganymede config%s     - Interactive menu to modify major inputs\n", banner.Bold(), banner.Reset())
-	fmt.Printf("   • %sganymede status%s     - Inspect active settings and hotkey health\n", banner.Bold(), banner.Reset())
-	fmt.Printf("   • %sganymede help%s       - Complete documentation of all commands\n", banner.Bold(), banner.Reset())
+	fmt.Printf("   %sHandy Commands:%s\n", bold, reset)
+	for _, c := range [][2]string{
+		{"init", "Run the interactive 3-step setup wizard"},
+		{"pick", "Pick a color anywhere on screen right now"},
+		{"start", "Listen for the hotkey (--background to free the terminal)"},
+		{"stop", "Stop the background listener"},
+		{"config", "Change your preferences"},
+		{"status", "Inspect active settings and hotkey health"},
+		{"help", "Complete documentation of all commands"},
+	} {
+		fmt.Printf("   • %sganymede %-8s%s - %s\n", bold, c[0], reset, c[1])
+	}
 	fmt.Println()
-	fmt.Printf("   %sTip: Run 'ganymede init' anytime to reconfigure color mode, hotkey, or startup!%s\n\n", dim, banner.Reset())
 }

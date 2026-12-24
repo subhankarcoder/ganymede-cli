@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"math"
 	"strings"
+
+	"ganymede-cli/console"
 )
 
 // RGB represents an 8-bit RGB color
@@ -62,12 +64,11 @@ func (c RGB) Format(mode string) string {
 	}
 }
 
-// ANSIColorBlock returns a truecolor colored block for terminal preview
+// ANSIColorBlock returns a truecolor colored block for terminal preview, or
+// nothing when styling is off
 func (c RGB) ANSIColorBlock() string {
+	if !console.Color {
+		return ""
+	}
 	return fmt.Sprintf("\x1b[48;2;%d;%d;%dm   \x1b[0m", c.R, c.G, c.B)
-}
-
-// ANSITextColor returns an ANSI foreground truecolor string
-func (c RGB) ANSITextColor(text string) string {
-	return fmt.Sprintf("\x1b[38;2;%d;%d;%dm%s\x1b[0m", c.R, c.G, c.B, text)
 }
